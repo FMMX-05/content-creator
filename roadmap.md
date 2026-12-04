@@ -1,0 +1,2 @@
+- [ ] Build the complete role-aware Content Studio experience from the uploaded screen brief.
+- [ ] Add and verify concrete role permission tests and the main preview flow.
