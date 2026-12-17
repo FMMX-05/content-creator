@@ -1,0 +1,9 @@
+src_backup*
+sample-report.txt
+cleanup.ps1
+*.bak
+bun.lock
+bun.lockb
+node_modules
+.env
+.env.*
