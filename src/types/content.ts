@@ -52,6 +52,8 @@ export interface FeedbackComment {
   text: string;
   /** The exact text this comment is about, when it was made on a selection. */
   quote?: string;
+  /** Set when the editor marks this review request as done. */
+  completedAt?: string;
 }
 
 export interface DraftContent {
@@ -66,6 +68,8 @@ export interface DraftContent {
   guardrails: GuardrailCheck[];
   version: number;
   comments: FeedbackComment[];
+  metaDescription: string;
+  keywords: string[];
 }
 
 export interface NewRequestInput {

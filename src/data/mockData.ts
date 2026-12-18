@@ -301,6 +301,17 @@ export const sampleDraft: DraftContent = {
   ],
   version: 3,
   comments: [],
+  metaDescription:
+    "Modernising legacy policy administration starts with the work. Learn how to map ownership, make exceptions visible and keep decisions accountable.",
+  keywords: [
+    "legacy policy administration",
+    "policy lifecycle",
+    "MGA operations",
+    "operating model",
+    "workflow automation",
+    "decision support",
+    "program business",
+  ],
 };
 
 /** Feedback that already exists on seeded requests (matches the audit log). */

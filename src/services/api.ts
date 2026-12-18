@@ -41,6 +41,22 @@ function record(action: string, item: string, user = "Maya Chen") {
 const nowLabel = () =>
   `Today, ${new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}`;
 
+/** Meta description and keywords for a new request, based on its topic and persona. */
+function buildMeta(id: string): { metaDescription: string; keywords: string[] } {
+  const request = requestStore.find((item) => item.id === id);
+  if (!request)
+    return { metaDescription: sampleDraft.metaDescription, keywords: sampleDraft.keywords };
+  const topic = request.topic.trim();
+  const persona = request.persona.trim();
+  const lead = `${topic}: a practical guide for ${persona} teams on mapping the work, making ownership visible and keeping decisions accountable.`;
+  const metaDescription =
+    lead.length <= 160 ? lead : `${lead.slice(0, 157).replace(/\s+\S*$/, "")}...`;
+  const keywords = [
+    ...new Set([topic.toLowerCase(), persona.toLowerCase(), ...sampleDraft.keywords.slice(1)]),
+  ];
+  return { metaDescription, keywords };
+}
+
 /** Returns the stored draft for a request, creating it from the sample the first time. */
 function draftFor(id: string): DraftContent {
   const existing = draftStore[id];
@@ -52,6 +68,7 @@ function draftFor(id: string): DraftContent {
     // Seeded requests keep the sample's version; a brand-new request starts at v1.
     version: seeded ? sampleDraft.version : 1,
     comments: [...(mockFeedback[id] ?? [])],
+    ...(seeded ? {} : buildMeta(id)),
   };
   draftStore[id] = created;
   return created;
@@ -237,4 +254,22 @@ export async function reopenConflict(id: string, user: string): Promise<DataConf
   );
   record("Reopened data conflict", id, user);
   return conflictStore.map((item) => ({ ...item }));
+}
+
+/** Marks every open review request as completed. The request goes back to In Review. */
+export async function completeFeedback(id: string, user: string): Promise<DraftContent> {
+  await wait();
+  const current = draftFor(id);
+  const completedAt = nowLabel();
+  draftStore[id] = {
+    ...current,
+    comments: current.comments.map((item) => (item.completedAt ? item : { ...item, completedAt })),
+  };
+  requestStore = requestStore.map((request) =>
+    request.id === id && request.status === "Changes Requested"
+      ? { ...request, status: "In Review", updatedAt: "Just now" }
+      : request,
+  );
+  record("Completed review requests", id, user);
+  return { ...draftFor(id) };
 }

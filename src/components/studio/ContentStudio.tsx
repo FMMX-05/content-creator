@@ -245,27 +245,19 @@ export function ContentStudio() {
         />
       )}
       <aside className={`studio-sidebar ${mobileMenuOpen ? "sidebar-open" : ""}`}>
+        <div className="workspace-brand">
+          <img src={workspaceBrand.logo} alt={workspaceBrand.name} className="h-8 w-auto" />
+        </div>
         <button
           className="brand-lockup"
           onClick={() => go("Dashboard")}
           aria-label="Content Producer Studio dashboard"
         >
-          <span className="brand-mark">
-            <img
-              src="/logo.png"
-              alt="Logo"
-              className="h-full w-full rounded-[inherit] object-contain"
-            />
-          </span>
           <span className="brand-words">
             <span>Content Producer</span>
             <span>STUDIO</span>
           </span>
         </button>
-        <div className="workspace-brand">
-          <img src={workspaceBrand.logo} alt={workspaceBrand.name} className="h-7 w-auto" />
-          <p className="workspace-tagline truncate text-[10px]">{workspaceBrand.tagline}</p>
-        </div>
         <div className="sidebar-nav">
           {[...new Set(visibleNav.map((item) => item.group))].map((group) => (
             <div key={group} className="nav-group">

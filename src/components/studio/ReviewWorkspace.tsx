@@ -44,6 +44,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   approveDraft,
+  completeFeedback,
   exportDraft,
   getDraft,
   getRequest,
@@ -55,15 +56,26 @@ import type {
   ContentRequest,
   DraftContent,
   EvidenceSource,
+  FeedbackComment,
   GuardrailCheck,
   UserRole,
 } from "@/types/content";
 import { canApprove, canEditDraft } from "@/lib/permissions";
 import { roleUsers } from "@/lib/users";
 import { ExportMenu } from "@/components/studio/ExportMenu";
+import { ReviewRequests } from "@/components/studio/ReviewRequests";
+import { SeoMetaCard } from "@/components/studio/SeoMetaCard";
 import { StatusBadge } from "@/components/studio/StudioUi";
 
 const exportFormats = ["Copy", "Markdown", "HTML", "DOCX", "JSON-LD"];
+
+/** Finds a quoted piece of text in a draft, ignoring differences in spaces and line breaks. */
+function findQuote(text: string, quote: string): { index: number; length: number } | null {
+  const words = quote.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return null;
+  const match = new RegExp(words.map(escapeRegExp).join("\\s+")).exec(text);
+  return match ? { index: match.index, length: match[0].length } : null;
+}
 
 type IssueMark = { name: string; quote: string };
 
@@ -155,6 +167,8 @@ export function ReviewWorkspace({
   const [selectedCheck, setSelectedCheck] = useState<string | null>(null);
   const [scrollRequest, setScrollRequest] = useState<{ name: string; n: number } | null>(null);
   const scrollCount = useRef(0);
+  const [editRequest, setEditRequest] = useState<{ quote: string; n: number } | null>(null);
+  const editCount = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -188,6 +202,23 @@ export function ReviewWorkspace({
     target.scrollIntoView({ behavior: "smooth", block: "center" });
     target.focus({ preventScroll: true });
   }, [scrollRequest]);
+
+  // "Update request": open the draft editor and select the text the request is about.
+  useEffect(() => {
+    if (!editRequest) return;
+    const box = document.getElementById("draft-editor") as HTMLTextAreaElement | null;
+    if (!box) return;
+    box.scrollIntoView({ behavior: "smooth", block: "center" });
+    box.focus({ preventScroll: true });
+    const found = editRequest.quote ? findQuote(box.value, editRequest.quote) : null;
+    if (found) {
+      box.setSelectionRange(found.index, found.index + found.length);
+      box.scrollTop = Math.max(
+        0,
+        (found.index / Math.max(1, box.value.length)) * box.scrollHeight - box.clientHeight / 2,
+      );
+    }
+  }, [editRequest]);
   if (!draft || !request)
     return (
       <div className="space-y-5">
@@ -203,7 +234,6 @@ export function ReviewWorkspace({
     (draft.article !== savedDraft.article ||
       draft.linkedIn !== savedDraft.linkedIn ||
       draft.video !== savedDraft.video);
-  const latestFeedback = draft.comments.at(-1);
   const feedbackHistory = [...draft.comments].reverse(); // newest first
 
   const content =
@@ -327,6 +357,36 @@ export function ReviewWorkspace({
       video: savedDraft.video,
     });
   };
+  const openRequest = (item: FeedbackComment) => {
+    const fields = [
+      ["article", draft.article],
+      ["linkedin", draft.linkedIn],
+      ["video", draft.video],
+    ] as const;
+    const quote = item.quote ?? "";
+    const hit = quote ? fields.find(([, text]) => findQuote(text, quote)) : undefined;
+    if (quote && !hit)
+      toast.info("The quoted text is no longer in the draft. Opened it for editing.");
+    editCount.current += 1;
+    setTab(hit ? hit[0] : "article");
+    setEditable(true);
+    setEditRequest({ quote: hit ? quote : "", n: editCount.current });
+  };
+  const completeRequests = async () => {
+    setBusy(true);
+    try {
+      const updated = await completeFeedback(requestId, me.name);
+      setDraft((current) => (current ? { ...current, comments: updated.comments } : current));
+      const nextRequest = await getRequest(requestId);
+      setRequest(nextRequest ?? null);
+      onUpdate(nextRequest);
+      toast.success("Review requests marked as completed.");
+    } catch {
+      toast.error("Couldn't update the review requests. Please try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
   const approve = async () => {
     setBusy(true);
     try {
@@ -399,46 +459,9 @@ export function ReviewWorkspace({
           Nothing goes live without human approval.
         </p>
       </div>
-      {request.status === "Changes Requested" && (
-        <div
-          id="requested-changes"
-          role="status"
-          className="mb-5 flex items-start gap-3 rounded-md border border-warning-border bg-warning-soft px-4 py-3"
-        >
-          <MessageSquareText className="mt-0.5 size-4 shrink-0 text-warning-foreground" />
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-foreground">
-              {latestFeedback ? `${latestFeedback.author} requested changes` : "Changes requested"}
-            </p>
-            {latestFeedback && (
-              <p className="text-xs text-muted-foreground">
-                {latestFeedback.role} · {latestFeedback.createdAt}
-              </p>
-            )}
-            <p className="mt-2 text-sm leading-6 text-foreground">
-              {latestFeedback
-                ? latestFeedback.text
-                : "No written feedback was recorded for this request."}
-            </p>
-            {canEditDraft(role) && !editable && (
-              <Button
-                size="sm"
-                variant="outline"
-                className="mt-3"
-                onClick={() => {
-                  setTab("article");
-                  setEditable(true);
-                }}
-              >
-                Revise draft
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
 
-      <div className="grid items-start gap-5 2xl:grid-cols-[260px_minmax(400px,1fr)_285px] xl:grid-cols-[220px_minmax(360px,1fr)]">
-        <aside className="space-y-4 xl:sticky xl:top-24">
+      <div className="grid items-start gap-5 xl:grid-cols-[220px_minmax(360px,1fr)] xl:grid-rows-[auto_1fr] 2xl:grid-cols-[260px_minmax(400px,1fr)_285px] 2xl:grid-rows-[auto]">
+        <aside className="space-y-4 xl:col-start-1 xl:row-start-1 2xl:sticky 2xl:top-24 2xl:max-h-[calc(100vh-7rem)] 2xl:overflow-y-auto">
           <section className="review-panel">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-sm font-semibold">Brief summary</h2>
@@ -488,7 +511,7 @@ export function ReviewWorkspace({
           </section>
         </aside>
 
-        <section className="min-w-0">
+        <section className="min-w-0 xl:col-start-2 xl:row-span-2 xl:row-start-1 2xl:row-span-1">
           <Tabs value={tab} onValueChange={setTab}>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <TabsList className="h-auto flex-wrap justify-start">
@@ -548,6 +571,7 @@ export function ReviewWorkspace({
                   </div>
                   {editable ? (
                     <Textarea
+                      id="draft-editor"
                       className="min-h-[650px] resize-y border-0 p-0 text-sm leading-7 shadow-none focus-visible:ring-0"
                       value={content}
                       onChange={(event) => changeContent(event.target.value)}
@@ -610,55 +634,75 @@ export function ReviewWorkspace({
                 )}
               </TabsContent>
             ))}
-            <TabsContent value="schema" className="mt-4 space-y-4">
-              <div className="editor-panel">
-                <div className="mb-4 flex items-center justify-between">
-                  <h2 className="text-sm font-semibold">Article structured data</h2>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => copyText(draft.schema, "JSON-LD")}
-                  >
-                    <Copy />
-                    Copy JSON-LD
-                  </Button>
-                </div>
-                <pre className="overflow-x-auto rounded-md bg-muted p-4 text-xs leading-6 text-foreground">
-                  <code>{draft.schema}</code>
-                </pre>
-              </div>
-              <div className="editor-panel">
-                <div className="mb-4 flex items-center justify-between">
-                  <h2 className="text-sm font-semibold">Frequently asked questions</h2>
-                  <Badge variant="secondary">{draft.faqs.length} answers</Badge>
-                </div>
-                <div className="divide-y divide-border">
-                  {draft.faqs.map((faq) => (
-                    <div key={faq.question} className="py-4 first:pt-0 last:pb-0">
-                      <div className="flex items-start justify-between gap-4">
-                        <h3 className="text-sm font-medium leading-6 text-foreground">
-                          {faq.question}
-                        </h3>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className="size-8 shrink-0"
-                          aria-label={`Copy answer for ${faq.question}`}
-                          onClick={() => copyText(`${faq.question}\n\n${faq.answer}`, "FAQ answer")}
-                        >
-                          <Copy />
-                        </Button>
-                      </div>
-                      <p className="mt-2 text-sm leading-6 text-muted-foreground">{faq.answer}</p>
+            <TabsContent value="schema" className="mt-4">
+              <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
+                <div className="min-w-0 space-y-4">
+                  <div className="editor-panel">
+                    <div className="mb-4 flex items-center justify-between">
+                      <h2 className="text-sm font-semibold">Article structured data</h2>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => copyText(draft.schema, "JSON-LD")}
+                      >
+                        <Copy />
+                        Copy JSON-LD
+                      </Button>
                     </div>
-                  ))}
+                    <pre className="overflow-x-auto rounded-md bg-muted p-4 text-xs leading-6 text-foreground">
+                      <code>{draft.schema}</code>
+                    </pre>
+                  </div>
+                  <div className="editor-panel">
+                    <div className="mb-4 flex items-center justify-between">
+                      <h2 className="text-sm font-semibold">Frequently asked questions</h2>
+                      <Badge variant="secondary">{draft.faqs.length} answers</Badge>
+                    </div>
+                    <div className="divide-y divide-border">
+                      {draft.faqs.map((faq) => (
+                        <div key={faq.question} className="py-4 first:pt-0 last:pb-0">
+                          <div className="flex items-start justify-between gap-4">
+                            <h3 className="text-sm font-medium leading-6 text-foreground">
+                              {faq.question}
+                            </h3>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="size-8 shrink-0"
+                              aria-label={`Copy answer for ${faq.question}`}
+                              onClick={() =>
+                                copyText(`${faq.question}\n\n${faq.answer}`, "FAQ answer")
+                              }
+                            >
+                              <Copy />
+                            </Button>
+                          </div>
+                          <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                            {faq.answer}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
+                <SeoMetaCard
+                  metaDescription={draft.metaDescription}
+                  keywords={draft.keywords}
+                  onCopy={(text, label) => copyText(text, label)}
+                />
               </div>
             </TabsContent>
           </Tabs>
+          <ReviewRequests
+            comments={draft.comments}
+            canEdit={canEditDraft(role)}
+            busy={busy}
+            onUpdate={openRequest}
+            onComplete={() => void completeRequests()}
+          />
         </section>
 
-        <aside className="space-y-4 xl:sticky xl:top-24">
+        <aside className="space-y-4 xl:col-start-1 xl:row-start-2 2xl:col-start-3 2xl:row-start-1 2xl:sticky 2xl:top-24 2xl:max-h-[calc(100vh-7rem)] 2xl:overflow-y-auto">
           <section className="review-panel" id="guardrail-report">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold">Guardrail report</h2>
