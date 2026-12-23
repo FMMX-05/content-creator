@@ -1,18 +1,36 @@
 import { useEffect, useRef, useState } from "react";
-import { Send, Sparkles } from "lucide-react";
+import { Send, Sparkles, ThumbsDown, ThumbsUp } from "lucide-react";
+import { toast } from "sonner";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
-type Msg = { role: "user" | "assistant"; content: string };
+type SourceRef = { id: string; title: string; collection: string; ref: string };
+type Msg = {
+  role: "user" | "assistant";
+  content: string;
+  sources?: SourceRef[];
+  interactionId?: string | null;
+  rating?: 1 | -1;
+};
 
-const MODEL = "openai/gpt-oss-120b";
-const SYSTEM_PROMPT =
-  "You are MXAI, the assistant inside Content Producer Studio by ModNexus. Help with blog posts, LinkedIn posts, video scripts, content ideas, persona messaging, content calendars, competitor content analysis and editing drafts. The audience is the insurance and MGA industry. Be clear and practical, do not invent statistics, and flag any claim that needs to be verified against the knowledge base.";
+const PERSONAS = ["Ops and IT", "Leadership", "Underwriting", "Claims", "Finance and Billing"] as const;
+const CHAT_WEBHOOK =
+  import.meta.env["VITE_N8N_MXAI_WEBHOOK_URL"] ?? "http://localhost:5678/webhook/mxai-chat";
+const FEEDBACK_WEBHOOK =
+  import.meta.env["VITE_N8N_MXAI_FEEDBACK_URL"] ?? "http://localhost:5678/webhook/mxai-feedback";
 
 const SUGGESTIONS = [
   "Write a LinkedIn post about modernising legacy policy administration",
   "Give me 5 blog ideas for MGA principals",
   "Turn this idea into a 60-second video script",
-  "How can I make my draft more evidence-backed?",
+  "What did Treaty Oak achieve in quote activity?",
   "What should I compare in a competitor content analysis?",
   "Suggest a content calendar for next month",
 ];
@@ -20,6 +38,8 @@ const SUGGESTIONS = [
 export function MxaiPage() {
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
+  const [persona, setPersona] = useState<string>("Ops and IT");
+  const [mode, setMode] = useState<"external" | "internal">("external");
   const [loading, setLoading] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -30,32 +50,64 @@ export function MxaiPage() {
   async function send(text?: string) {
     const q = (text ?? input).trim();
     if (!q || loading) return;
+    const history = messages.map(({ role, content }) => ({ role, content }));
     const next: Msg[] = [...messages, { role: "user", content: q }];
     setMessages(next);
     setInput("");
     setLoading(true);
     try {
-      const key = import.meta.env.VITE_GROQ_API_KEY as string | undefined;
-      if (!key) throw new Error("Missing VITE_GROQ_API_KEY. Add it to .env.local and restart the dev server.");
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      const res = await fetch(CHAT_WEBHOOK, {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-        body: JSON.stringify({ model: MODEL, messages: [{ role: "system", content: SYSTEM_PROMPT }, ...next] }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: q, history, persona, mode }),
       });
-      if (!res.ok) throw new Error(`Groq error ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      if (!res.ok) throw new Error(`MXAI error ${res.status}: ${(await res.text()).slice(0, 200)}`);
       const data = await res.json();
-      const reply = data.choices?.[0]?.message?.content ?? "No response.";
-      setMessages([...next, { role: "assistant", content: reply }]);
+      setMessages([
+        ...next,
+        {
+          role: "assistant",
+          content: data.answer ?? "No response.",
+          sources: Array.isArray(data.sources) ? data.sources : [],
+          interactionId: data.interactionId ?? null,
+        },
+      ]);
     } catch (e) {
-      setMessages([...next, { role: "assistant", content: e instanceof Error ? e.message : "Something went wrong." }]);
+      setMessages([
+        ...next,
+        {
+          role: "assistant",
+          content: e instanceof Error ? e.message : "Could not reach MXAI n8n webhook.",
+        },
+      ]);
     } finally {
       setLoading(false);
     }
   }
 
+  async function sendFeedback(idx: number, rating: 1 | -1) {
+    const target = messages[idx];
+    if (!target?.interactionId) return;
+    let note = "";
+    if (rating === -1) {
+      note = globalThis.prompt("Optional: tell MXAI what to improve next time") ?? "";
+    }
+    setMessages((prev) => prev.map((m, i) => (i === idx ? { ...m, rating } : m)));
+    try {
+      await fetch(FEEDBACK_WEBHOOK, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ interactionId: target.interactionId, rating, note }),
+      });
+      toast.success(note ? "Feedback saved and learned by MXAI." : "Feedback saved.");
+    } catch {
+      toast.error("Failed to save feedback.");
+    }
+  }
+
   return (
     <div className="flex h-[calc(100vh-10rem)] min-h-[520px] flex-col gap-4">
-      <div className="flex items-start justify-between">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="grid h-11 w-11 place-items-center rounded-xl bg-primary text-primary-foreground">
             <Sparkles className="h-5 w-5" />
@@ -63,13 +115,43 @@ export function MxaiPage() {
           <div>
             <h1 className="text-2xl font-semibold leading-tight">MXAI</h1>
             <p className="text-sm text-muted-foreground">
-              Ask about your content requests, drafts, personas and competitors · groq - {MODEL}
+              Hybrid RAG + Brand & Compliance · n8n + Qwen 3.5 (4B)
             </p>
           </div>
         </div>
-        <Button variant="outline" size="sm" onClick={() => { setMessages([]); setInput(""); }}>
-          New chat
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Select value={persona} onValueChange={setPersona}>
+            <SelectTrigger className="w-[175px]">
+              <SelectValue placeholder="Persona" />
+            </SelectTrigger>
+            <SelectContent>
+              {PERSONAS.map((p) => (
+                <SelectItem key={p} value={p}>
+                  {p}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <div className="flex rounded-lg border bg-background p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setMode("external")}
+              className={`rounded-md px-3 py-1.5 font-medium ${mode === "external" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
+            >
+              External
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("internal")}
+              className={`rounded-md px-3 py-1.5 font-medium ${mode === "internal" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
+            >
+              Internal
+            </button>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => { setMessages([]); setInput(""); }}>
+            New chat
+          </Button>
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col rounded-xl border bg-card">
@@ -77,7 +159,7 @@ export function MxaiPage() {
           {messages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-4 text-center">
               <p className="text-sm text-muted-foreground">
-                Ask me anything about your content, drafts, personas or competitors. Try one of these:
+                Ask me anything grounded in Cogitate's Knowledge Base. Try one of these:
               </p>
               <div className="flex max-w-3xl flex-wrap justify-center gap-2">
                 {SUGGESTIONS.map((s) => (
@@ -95,17 +177,50 @@ export function MxaiPage() {
             <div className="space-y-4">
               {messages.map((m, i) => (
                 <div key={i} className={m.role === "user" ? "flex justify-end" : "flex justify-start"}>
-                  <div
-                    className={
-                      "max-w-[80%] whitespace-pre-wrap rounded-xl px-4 py-3 text-sm " +
-                      (m.role === "user" ? "bg-primary text-primary-foreground" : "bg-muted")
-                    }
-                  >
-                    {m.content}
+                  <div className="max-w-[80%] space-y-2">
+                    <div
+                      className={
+                        "whitespace-pre-wrap rounded-xl px-4 py-3 text-sm " +
+                        (m.role === "user" ? "bg-primary text-primary-foreground" : "bg-muted")
+                      }
+                    >
+                      {m.content}
+                    </div>
+                    {m.role === "assistant" && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {m.sources?.map((s) => (
+                          <Badge key={s.id} variant="secondary" title={`${s.title} (${s.collection})`}>
+                            {s.id} · {s.title}
+                          </Badge>
+                        ))}
+                        {m.interactionId && (
+                          <div className="ml-auto flex items-center gap-1">
+                            <Button
+                              variant={m.rating === 1 ? "default" : "ghost"}
+                              size="icon"
+                              className="h-7 w-7"
+                              onClick={() => sendFeedback(i, 1)}
+                              aria-label="Helpful"
+                            >
+                              <ThumbsUp className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              variant={m.rating === -1 ? "destructive" : "ghost"}
+                              size="icon"
+                              className="h-7 w-7"
+                              onClick={() => sendFeedback(i, -1)}
+                              aria-label="Needs improvement"
+                            >
+                              <ThumbsDown className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}
-              {loading && <p className="text-sm text-muted-foreground">Thinking…</p>}
+              {loading && <p className="text-sm text-muted-foreground">Searching Knowledge Base…</p>}
               <div ref={endRef} />
             </div>
           )}
@@ -116,7 +231,7 @@ export function MxaiPage() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
-            placeholder="Ask MXAI about your content, drafts, personas..."
+            placeholder={`Ask MXAI (${persona} · ${mode} mode)...`}
             className="h-11 flex-1 rounded-lg border bg-background px-4 text-sm outline-none focus:ring-2 focus:ring-primary"
           />
           <Button onClick={() => send()} disabled={loading || !input.trim()} className="h-11">

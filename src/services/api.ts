@@ -1,3 +1,5 @@
+import { getSupabase } from "@/lib/supabase";
+import { whenLabel } from "@/services/automation";
 import {
   mockAuditLog,
   mockConflicts,
@@ -209,8 +211,23 @@ export async function uploadSource(input: SourceUploadInput): Promise<EvidenceSo
 }
 
 export async function listSources(): Promise<EvidenceSource[]> {
-  await wait();
-  return [...sourceStore];
+  const { data, error } = await getSupabase()
+    .from("kb_sources")
+    .select("id, title, collection, passage, status, chunks, updated_at")
+    .order("updated_at", { ascending: false });
+
+  if (error) throw error;
+
+  return (data ?? []).map((row) => ({
+    id: row.id,
+    title: row.title,
+    collection: row.collection,
+    passage: row.passage || "",
+    relevance: 100,
+    status: row.status,
+    chunks: row.chunks ?? 0,
+    updatedAt: row.updated_at ? whenLabel(row.updated_at) : "Just now",
+  }));
 }
 
 export async function getAuditLog(): Promise<AuditEntry[]> {

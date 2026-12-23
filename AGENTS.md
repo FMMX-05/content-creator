@@ -1,33 +1,228 @@
-<!-- LOVABLE:BEGIN -->
-> [!IMPORTANT]
-> This project is connected to [Lovable](https://lovable.dev). Avoid rewriting
-> published git history — force pushing, or rebasing/amending/squashing commits
-> that are already pushed — as it rewrites history on Lovable's side and the
-> user will likely lose their project history.
->
-> Commits you push to the connected branch sync back to Lovable and show up in
-> the editor, so keep the branch in a working state.
+@'
+import hashlib
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from html.parser import HTMLParser
 
-## What Lovable manages
+import requests
+from supabase import Client, create_client
 
-Rules outside this block are the project's own. Change the pieces below in
-Lovable, not by hand. With the [Lovable MCP](https://mcp.lovable.dev)
-connected, `send_message` asks Lovable to do it; otherwise ask the user to
-use the editor.
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_EMBED_MODEL = os.getenv("OLLAMA_EMBED_MODEL", "nomic-embed-text")
 
-- **Database.** Do not add or edit `supabase/migrations/` or `drizzle/`.
-  Ask Lovable to change the schema.
-- **Generated files.** Do not edit a file whose header says it is automatically
-  generated.
-- **AI gateway.** Keep model calls on Lovable's gateway, and keep
-  `LOVABLE_API_KEY` out of browser code.
-- **Connectors.** Lovable provides native connectors. `list_connectors` shows
-  which are enabled; `add_connector` only returns the dashboard link. When a
-  connector is enabled, calls go through the connector gateway and need
-  `LOVABLE_API_KEY`. When Lovable does not provide one, users can bring their
-  own key and store it in Secrets.
-- **Secrets.** Lovable manages them. Do not put secret values in the repo.
-<!-- LOVABLE:END -->
 
-## Application structure
-- Keep the mock-driven Content Studio UI in focused page components, with typed mock records in `src/data`, shared contracts in `src/types`, and UI-facing data operations in `src/services/api.ts`; this keeps a future gateway replacement isolated from presentation.
+class CleanHTMLParser(HTMLParser):
+    def _init_(self):
+        super()._init_()
+        self.skip_depth = 0
+        self.in_title = False
+        self.title_parts = []
+        self.text_parts = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in {"script", "style", "nav", "footer", "header", "noscript", "svg"}:
+            self.skip_depth += 1
+        elif t == "title" and self.skip_depth == 0:
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in {"script", "style", "nav", "footer", "header", "noscript", "svg"} and self.skip_depth > 0:
+            self.skip_depth -= 1
+        elif t == "title":
+            self.in_title = False
+        elif t in {"p", "h1", "h2", "h3", "h4", "li", "br", "div", "section"} and self.skip_depth == 0:
+            self.text_parts.append("\n")
+
+    def handle_data(self, data):
+        if self.skip_depth > 0:
+            return
+        cleaned = data.strip()
+        if not cleaned:
+            return
+        if self.in_title:
+            self.title_parts.append(cleaned)
+        self.text_parts.append(cleaned + " ")
+
+
+def get_supabase() -> Client:
+    url = os.getenv("SUPABASE_URL") or os.getenv("VITE_SUPABASE_URL") or "http://127.0.0.1:54321"
+    key = os.getenv("SUPABASE_KEY") or os.getenv("VITE_SUPABASE_PUBLISHABLE_KEY")
+    if not key:
+        raise RuntimeError("Set SUPABASE_KEY first.")
+    return create_client(url, key)
+
+
+def embed_text(text: str):
+    res = requests.post(
+        f"{OLLAMA_URL}/api/embeddings",
+        json={"model": OLLAMA_EMBED_MODEL, "prompt": text},
+        timeout=60,
+    )
+    res.raise_for_status()
+    return res.json()["embedding"]
+
+
+def chunk_text(text: str, size: int = 900, overlap: int = 150):
+    cleaned = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+", " ", text)).strip()
+    if not cleaned:
+        return []
+    chunks = []
+    start = 0
+    while start < len(cleaned):
+        end = min(len(cleaned), start + size)
+        chunks.append(cleaned[start:end].strip())
+        if end >= len(cleaned):
+            break
+        start = max(0, end - overlap)
+    return [c for c in chunks if c]
+
+
+def is_denied(url: str, denylist) -> bool:
+    return any(re.search(p, url, re.IGNORECASE) for p in denylist)
+
+
+def expand_sitemaps(sb: Client, denylist) -> None:
+    sitemaps = (
+        sb.table("crawl_sources")
+        .select("id, url, collection, visibility")
+        .eq("enabled", True)
+        .eq("kind", "sitemap")
+        .execute()
+        .data
+        or []
+    )
+    ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    for sm in sitemaps:
+        try:
+            resp = requests.get(sm["url"], timeout=20, headers={"User-Agent": "ContentCompassBot/1.0"})
+            resp.raise_for_status()
+            root = ET.fromstring(resp.text)
+            added = 0
+            for url_el in root.findall("sm:url", ns):
+                loc = url_el.findtext("sm:loc", default="", namespaces=ns).strip()
+                lastmod = url_el.findtext("sm:lastmod", default="", namespaces=ns).strip() or None
+                if not loc or is_denied(loc, denylist):
+                    continue
+                sb.table("crawl_sources").upsert(
+                    {
+                        "url": loc,
+                        "kind": "page",
+                        "collection": sm["collection"],
+                        "visibility": sm["visibility"],
+                        "enabled": True,
+                        "last_lastmod": lastmod,
+                    },
+                    on_conflict="url",
+                    ignore_duplicates=True,
+                ).execute()
+                added += 1
+            sb.table("crawl_sources").update(
+                {"status": "Indexed", "last_crawled": datetime.now(timezone.utc).isoformat()}
+            ).eq("id", sm["id"]).execute()
+            print(f"[SITEMAP] {sm['url']} -> {added} URLs checked")
+        except Exception as exc:
+            print(f"[SITEMAP ERR] {sm['url']} -> {exc}")
+
+
+def main() -> None:
+    refresh = "--refresh" in sys.argv
+    sb = get_supabase()
+    denylist = [r["pattern"] for r in (sb.table("crawl_denylist").select("pattern").execute().data or [])]
+
+    expand_sitemaps(sb, denylist)
+
+    query = (
+        sb.table("crawl_sources")
+        .select("id, url, kind, collection, visibility")
+        .eq("enabled", True)
+        .eq("kind", "page")
+    )
+    if not refresh:
+        query = query.eq("status", "Pending").limit(50)
+
+    rows = query.execute().data or []
+    print(f"Found {len(rows)} pages ({'refresh' if refresh else 'pending'})...")
+
+    for row in rows:
+        url = row["url"]
+        if is_denied(url, denylist):
+            sb.table("crawl_sources").update({"status": "Skipped"}).eq("id", row["id"]).execute()
+            print(f"[SKIP denylist] {url}")
+            continue
+        try:
+            resp = requests.get(url, timeout=20, headers={"User-Agent": "ContentCompassBot/1.0"})
+            resp.raise_for_status()
+            parser = CleanHTMLParser()
+            parser.feed(resp.text)
+            title = " ".join(parser.title_parts).strip() or url
+            chunks = chunk_text("".join(parser.text_parts))
+            if not chunks:
+                sb.table("crawl_sources").update({"status": "Failed"}).eq("id", row["id"]).execute()
+                continue
+
+            content_hash = hashlib.sha256("\n".join(chunks).encode("utf-8")).hexdigest()
+            existing = (
+                sb.table("kb_sources")
+                .select("id, content_hash")
+                .eq("source_ref", url)
+                .limit(1)
+                .execute()
+                .data
+            )
+            if existing and existing[0].get("content_hash") == content_hash:
+                sb.table("crawl_sources").update(
+                    {"status": "Indexed", "last_crawled": datetime.now(timezone.utc).isoformat()}
+                ).eq("id", row["id"]).execute()
+                print(f"[UNCHANGED] {title[:60]}")
+                continue
+
+            src_res = (
+                sb.table("kb_sources")
+                .upsert(
+                    {
+                        "title": title[:160],
+                        "collection": row["collection"],
+                        "source_type": "url",
+                        "source_ref": url,
+                        "status": "Indexed",
+                        "visibility": row["visibility"],
+                        "chunks": len(chunks),
+                        "passage": chunks[0][:240],
+                        "content_hash": content_hash,
+                    },
+                    on_conflict="source_ref",
+                )
+                .execute()
+            )
+            source_id = src_res.data[0]["id"]
+            sb.table("kb_chunks").delete().eq("source_id", source_id).execute()
+            chunk_rows = [
+                {
+                    "source_id": source_id,
+                    "collection": row["collection"],
+                    "visibility": row["visibility"],
+                    "chunk_index": i,
+                    "content": c,
+                    "embedding": embed_text(c),
+                    "metadata": {"url": url},
+                }
+                for i, c in enumerate(chunks)
+            ]
+            sb.table("kb_chunks").insert(chunk_rows).execute()
+            sb.table("crawl_sources").update(
+                {"status": "Indexed", "last_crawled": datetime.now(timezone.utc).isoformat()}
+            ).eq("id", row["id"]).execute()
+            tag = "UPDATED" if existing else "OK"
+            print(f"[{tag}] {title[:60]} ({len(chunks)} chunks)")
+        except Exception as exc:
+            sb.table("crawl_sources").update({"status": "Failed"}).eq("id", row["id"]).execute()
+            print(f"[ERR] {url} -> {exc}")
+
+
+main()
+'@ | Set-Content -Path "scripts\crawl_kb.py" -Encoding UTF8

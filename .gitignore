@@ -53,3 +53,10 @@ src_backup/
 src_backup_*/
 src_backup_before_*/
 *.bak
+
+# Supabase local temporary files
+supabase/.temp/
+
+# Accidental empty files
+/list[float]
+/py
